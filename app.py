@@ -2,9 +2,13 @@ import streamlit as st
 from pdf2docx import Converter
 import fitz  # PyMuPDF
 from docx import Document
-from docx.shared import Pt, Inches
+from docx.shared import Pt, Inches, RGBColor
+from docx.enum.text import WD_TAB_ALIGNMENT
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import qn, nsdecls
 import tempfile
 import os
+import re
 
 # Page configuration
 st.set_page_config(
@@ -62,172 +66,129 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-def convert_clean_editable(pdf_path, docx_path, start_page=0, end_page=None):
-    """Extracts text in natural reading order with clean Word formatting (no floating boxes)."""
+# --- Word XML Helpers for Crisp Formatting ---
+
+def add_bottom_border(paragraph, color="1D4ED8", sz="6"):
+    """Adds a clean bottom divider line under section headings."""
+    pPr = paragraph._p.get_or_add_pPr()
+    pBdr = parse_xml(
+        f'<w:pBdr {nsdecls("w")}>'
+        f'  <w:bottom w:val="single" w:sz="{sz}" w:space="2" w:color="{color}"/>'
+        f'</w:pBdr>'
+    )
+    pPr.append(pBdr)
+
+def remove_table_borders(table):
+    """Makes a Word table completely borderless for clean 2-column alignment."""
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        '  <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '  <w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '  <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '  <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '  <w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '  <w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '</w:tblBorders>'
+    )
+    tblPr.append(borders)
+
+def add_right_aligned_line(doc, left_text, right_text, bold_left=False, font_size=10, color_hex=None):
+    """Creates a single line with text on the left and date flush right using a Word tab stop."""
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(2)
+    p.paragraph_format.space_after = Pt(2)
+    p.paragraph_format.tab_stops.add_tab_stop(Inches(7.0), WD_TAB_ALIGNMENT.RIGHT)
+
+    r_left = p.add_run(left_text)
+    r_left.font.name = "Calibri"
+    r_left.font.size = Pt(font_size)
+    r_left.bold = bold_left
+    if color_hex:
+        r_left.font.color.rgb = RGBColor.from_string(color_hex)
+
+    p.add_run("\t")
+
+    r_right = p.add_run(right_text)
+    r_right.font.name = "Calibri"
+    r_right.font.size = Pt(font_size)
+    r_right.bold = bold_left
+    if color_hex:
+        r_right.font.color.rgb = RGBColor.from_string(color_hex)
+    return p
+
+# --- Converter 1: Client Resume / Structured Formatter (Matches Your Sample) ---
+
+SECTION_HEADERS = {
+    "summary", "professional summary", "executive summary",
+    "core skills", "technical skills", "skills", "core competencies",
+    "certifications", "licenses & certifications",
+    "professional experience", "work experience", "experience", "employment history",
+    "education", "academic background"
+}
+
+DATE_PATTERN = re.compile(
+    r'((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4}\s*[-–—]\s*'
+    r'(?:Present|Current|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4})|\b\d{4}\b)\s*$',
+    re.IGNORECASE
+)
+
+def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
+    """Formats PDF content to match the clean, borderless layout of your reference DOCX."""
     pdf = fitz.open(pdf_path)
     doc = Document()
 
-    # Standardize page margins (0.75 in) for clean editing
+    # 0.75-inch margins give 7.0 inches of usable width (matches US Letter neatly)
     for section in doc.sections:
-        section.top_margin = Inches(0.75)
-        section.bottom_margin = Inches(0.75)
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
         section.left_margin = Inches(0.75)
         section.right_margin = Inches(0.75)
 
-    # Set clean default font
-    style = doc.styles["Normal"]
-    style.font.name = "Calibri"
-    style.font.size = Pt(11)
+    normal = doc.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = Pt(10)
 
     total_pages = len(pdf)
     end_idx = min(end_page, total_pages) if end_page is not None else total_pages
 
+    # Extract raw lines in reading order
+    raw_lines = []
     for page_num in range(start_page, end_idx):
         page = pdf[page_num]
-        # Sort blocks top-to-bottom, left-to-right for proper alignment
-        blocks = page.get_text("blocks")
-        blocks.sort(key=lambda b: (round(b[1], 1), b[0]))
-
-        for b in blocks:
-            text = b[4].strip()
-            if not text:
-                continue
-            # Clean internal hard line breaks inside the same paragraph
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            cleaned_text = " ".join(lines)
-            p = doc.add_paragraph(cleaned_text)
-            p.paragraph_format.space_after = Pt(6)
-            p.paragraph_format.line_spacing = 1.15
-
-        if page_num < end_idx - 1:
-            doc.add_page_break()
-
+        text = page.get_text("text")
+        for line in text.splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                raw_lines.append(cleaned)
     pdf.close()
-    doc.save(docx_path)
 
+    current_section = None
+    skills_table = None
+    is_first_line = True
 
-def convert_preserve_layout(pdf_path, docx_path, convert_all=True, start_page=0, end_page=None):
-    """Uses tuned pdf2docx parameters to reduce misalignment and broken tables."""
-    cv = Converter(pdf_path)
-    # Tuned settings to prevent aggressive box/table splitting
-    settings = {
-        "connected_border_tolerance": 0.5,
-        "line_overlap_threshold": 0.9,
-        "line_break_width_ratio": 0.5,
-        "line_separate_threshold": 5.0,
-        "new_paragraph_free_space_ratio": 0.85,
-        "multi_processing": False,
-    }
-    if convert_all:
-        cv.convert(docx_path, **settings)
-    else:
-        cv.convert(docx_path, start=int(start_page), end=int(end_page), **settings)
-    cv.close()
+    for line in raw_lines:
+        lower = line.lower().rstrip(":")
 
-    # Post-process: standardize margins so Word doesn't choke on weird PDF bounds
-    doc = Document(docx_path)
-    for section in doc.sections:
-        section.top_margin = Inches(0.6)
-        section.bottom_margin = Inches(0.6)
-        section.left_margin = Inches(0.6)
-        section.right_margin = Inches(0.6)
-    doc.save(docx_path)
+        # 1. Candidate Name (First line)
+        if is_first_line:
+            p = doc.add_paragraph()
+            p.paragraph_format.space_after = Pt(6)
+            r = p.add_run(line)
+            r.font.name = "Calibri"
+            r.font.size = Pt(18)
+            r.bold = True
+            r.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            is_first_line = False
+            continue
 
-
-# Header
-st.markdown("""
-    <div class="flowdoc-header">
-        <h1 class="brand-name">Flow<span class="brand-accent">Doc</span></h1>
-    </div>
-    <div class="subtitle">Turn static PDFs into clean, editable Word documents in seconds.</div>
-""", unsafe_allow_html=True)
-
-# File Uploader
-uploaded_file = st.file_uploader(
-    "Drop your PDF here",
-    type=["pdf"],
-    help="Works best with text-based PDFs."
-)
-
-if uploaded_file is not None:
-    st.info(f"Loaded: **{uploaded_file.name}** ({uploaded_file.size / 1024:.1f} KB)")
-
-    # Mode selector
-    mode = st.radio(
-        "Conversion Mode",
-        [
-            "Clean & Editable (Best for reformatting)",
-            "Preserve Original Layout (Keeps tables & columns)"
-        ],
-        index=0,
-        horizontal=True
-    )
-
-    # Optional page range controls
-    with st.expander("Conversion Options"):
-        convert_all = st.checkbox("Convert all pages", value=True)
-        start_page, end_page = 0, None
-        if not convert_all:
-            col1, col2 = st.columns(2)
-            with col1:
-                start_page = st.number_input("Start Page (1-indexed)", min_value=1, value=1) - 1
-            with col2:
-                end_page = st.number_input("End Page", min_value=1, value=1)
-
-    # Convert Action
-    if st.button("Convert to Word"):
-        with st.spinner("Converting with FlowDoc..."):
-            pdf_path = None
-            docx_path = None
-            try:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
-                    tmp_pdf.write(uploaded_file.getvalue())
-                    pdf_path = tmp_pdf.name
-
-                docx_path = pdf_path.replace(".pdf", ".docx")
-
-                if "Clean & Editable" in mode:
-                    convert_clean_editable(
-                        pdf_path,
-                        docx_path,
-                        start_page=0 if convert_all else int(start_page),
-                        end_page=None if convert_all else int(end_page)
-                    )
-                else:
-                    convert_preserve_layout(
-                        pdf_path,
-                        docx_path,
-                        convert_all=convert_all,
-                        start_page=start_page,
-                        end_page=end_page
-                    )
-
-                with open(docx_path, "rb") as f:
-                    docx_bytes = f.read()
-
-                output_filename = os.path.splitext(uploaded_file.name)[0] + ".docx"
-
-                st.success("Your Word document is ready.")
-                st.download_button(
-                    label="Download DOCX",
-                    data=docx_bytes,
-                    file_name=output_filename,
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    use_container_width=True
-                )
-
-            except Exception as e:
-                st.error(f"Conversion failed: {e}")
-
-            finally:
-                if pdf_path and os.path.exists(pdf_path):
-                    os.remove(pdf_path)
-                if docx_path and os.path.exists(docx_path):
-                    os.remove(docx_path)
-
-# Footer
-st.markdown(
-    '<div class="footer-note">FlowDoc keeps your files temporary and deletes them right after conversion. '
-    'Use Clean & Editable mode when you plan to reformat the document in Word.</div>',
-    unsafe_allow_html=True
-)
+        # 2. Section Heading Detection
+        if lower in SECTION_HEADERS:
+            current_section = lower
+            skills_table = None
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(10)
+            p.paragraph_format.space_after = Pt(4)
+            r = p.add_run(line)
+            r.font.name = "Calibri"
+            r
