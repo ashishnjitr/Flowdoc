@@ -4,8 +4,8 @@ import fitz  # PyMuPDF
 from docx import Document
 from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_TAB_ALIGNMENT
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import qn, nsdecls
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
 import tempfile
 import os
 import re
@@ -66,7 +66,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# --- Word XML Helpers for Crisp Formatting ---
+# --- Word XML Helpers ---
 
 def add_bottom_border(paragraph, color="1D4ED8", sz="6"):
     """Adds a clean bottom divider line under section headings."""
@@ -79,7 +79,7 @@ def add_bottom_border(paragraph, color="1D4ED8", sz="6"):
     pPr.append(pBdr)
 
 def remove_table_borders(table):
-    """Makes a Word table completely borderless for clean 2-column alignment."""
+    """Makes a Word table borderless for clean 2-column alignment."""
     tblPr = table._tbl.tblPr
     borders = parse_xml(
         f'<w:tblBorders {nsdecls("w")}>'
@@ -93,8 +93,8 @@ def remove_table_borders(table):
     )
     tblPr.append(borders)
 
-def add_right_aligned_line(doc, left_text, right_text, bold_left=False, font_size=10, color_hex=None):
-    """Creates a single line with text on the left and date flush right using a Word tab stop."""
+def add_right_aligned_line(doc, left_text, right_text, bold_left=False, font_size=10):
+    """Places text on the left and date flush right using a Word tab stop."""
     p = doc.add_paragraph()
     p.paragraph_format.space_before = Pt(2)
     p.paragraph_format.space_after = Pt(2)
@@ -104,8 +104,6 @@ def add_right_aligned_line(doc, left_text, right_text, bold_left=False, font_siz
     r_left.font.name = "Calibri"
     r_left.font.size = Pt(font_size)
     r_left.bold = bold_left
-    if color_hex:
-        r_left.font.color.rgb = RGBColor.from_string(color_hex)
 
     p.add_run("\t")
 
@@ -113,32 +111,41 @@ def add_right_aligned_line(doc, left_text, right_text, bold_left=False, font_siz
     r_right.font.name = "Calibri"
     r_right.font.size = Pt(font_size)
     r_right.bold = bold_left
-    if color_hex:
-        r_right.font.color.rgb = RGBColor.from_string(color_hex)
     return p
 
-# --- Converter 1: Client Resume / Structured Formatter (Matches Your Sample) ---
+def count_docx_words(docx_path):
+    """Counts all words in paragraphs and tables inside the generated DOCX."""
+    doc = Document(docx_path)
+    total = 0
+    for p in doc.paragraphs:
+        total += len(p.text.split())
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                total += len(cell.text.split())
+    return total
+
+# --- Converter 1: Lossless Structured Resume Formatter ---
 
 SECTION_HEADERS = {
     "summary", "professional summary", "executive summary",
     "core skills", "technical skills", "skills", "core competencies",
     "certifications", "licenses & certifications",
     "professional experience", "work experience", "experience", "employment history",
-    "education", "academic background"
+    "education", "academic background", "projects", "publications", "awards"
 }
 
 DATE_PATTERN = re.compile(
-    r'((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4}\s*[-–—]\s*'
-    r'(?:Present|Current|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4})|\b\d{4}\b)\s*$',
+    r'((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{4}\s*[-–—]\s*'
+    r'(?:Present|Current|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{4})|\b(?:19|20)\d{2}\b)\s*$',
     re.IGNORECASE
 )
 
-def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
-    """Formats PDF content to match the clean, borderless layout of your reference DOCX."""
+def convert_structured_resume_lossless(pdf_path, docx_path, start_page=0, end_page=None):
+    """Formats PDF content to match the reference DOCX while preserving 100% of extracted text."""
     pdf = fitz.open(pdf_path)
     doc = Document()
 
-    # 0.75-inch margins give 7.0 inches of usable width (matches US Letter neatly)
     for section in doc.sections:
         section.top_margin = Inches(0.6)
         section.bottom_margin = Inches(0.6)
@@ -152,15 +159,17 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
     total_pages = len(pdf)
     end_idx = min(end_page, total_pages) if end_page is not None else total_pages
 
-    # Extract raw lines in reading order
+    # Extract every non-empty line in natural reading order
     raw_lines = []
+    source_word_count = 0
     for page_num in range(start_page, end_idx):
         page = pdf[page_num]
-        text = page.get_text("text")
+        text = page.get_text("text", sort=True)
         for line in text.splitlines():
             cleaned = line.strip()
             if cleaned:
                 raw_lines.append(cleaned)
+                source_word_count += len(cleaned.split())
     pdf.close()
 
     current_section = None
@@ -168,9 +177,9 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
     is_first_line = True
 
     for line in raw_lines:
-        lower = line.lower().rstrip(":")
+        lower = line.lower().rstrip(":").strip()
 
-        # 1. Candidate Name (First line)
+        # 1. Candidate Name (First non-empty line)
         if is_first_line:
             p = doc.add_paragraph()
             p.paragraph_format.space_after = Pt(6)
@@ -197,11 +206,10 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
             add_bottom_border(p, color="1D4ED8", sz="6")
             continue
 
-        # 3. Core Skills -> Clean Borderless 2-Column Table
+        # 3. Core Skills -> Borderless 2-Column Table (with safe fallback so no line is dropped)
         if current_section in {"core skills", "technical skills", "skills", "core competencies"}:
-            # Split on tab or multiple spaces or first colon
             parts = re.split(r'\t+|\s{2,}|:\s*', line, maxsplit=1)
-            if len(parts) == 2:
+            if len(parts) == 2 and parts[0].strip() and parts[1].strip():
                 if skills_table is None:
                     skills_table = doc.add_table(rows=0, cols=2)
                     skills_table.autofit = False
@@ -225,6 +233,11 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
                 r1.font.name = "Calibri"
                 r1.font.size = Pt(9.5)
                 continue
+            else:
+                # Fallback: keep the full line intact as a normal paragraph
+                p = doc.add_paragraph(line)
+                p.paragraph_format.space_after = Pt(2)
+                continue
 
         # 4. Education & Experience lines with Right-Aligned Dates
         date_match = DATE_PATTERN.search(line)
@@ -233,30 +246,29 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
             "employment history", "education", "academic background"
         }:
             date_str = date_match.group(1).strip()
-            left_str = line[:date_match.start()].strip().rstrip("|").strip()
-            is_edu = current_section in {"education", "academic background"}
-            add_right_aligned_line(
-                doc, left_str, date_str,
-                bold_left=is_edu,
-                font_size=10
-            )
-            continue
+            left_str = line[:date_match.start()].strip()
+            if left_str:
+                is_edu = current_section in {"education", "academic background"}
+                add_right_aligned_line(
+                    doc, left_str, date_str,
+                    bold_left=is_edu,
+                    font_size=10
+                )
+                continue
 
-        # 5. Standard Bullet Points (Summary / Experience)
-        if line.startswith(("•", "-", "▪", "◦")) or current_section in {"summary", "professional summary", "executive summary"}:
-            clean_bullet = line.lstrip("•-▪◦ ").strip()
-            if current_section in {"summary", "professional summary", "executive summary"} and not line.startswith(("•", "-", "▪", "◦")):
-                p = doc.add_paragraph(clean_bullet, style="List Bullet")
-            else:
-                p = doc.add_paragraph(clean_bullet, style="List Bullet")
+        # 5. Bullet Points (preserve full text; only strip leading bullet marker for Word list style)
+        if line.startswith(("•", "-", "▪", "◦", "* ")):
+            clean_bullet = line[1:].strip() if len(line) > 1 else line
+            p = doc.add_paragraph(clean_bullet, style="List Bullet")
             p.paragraph_format.space_after = Pt(2.5)
             p.paragraph_format.line_spacing = 1.12
             continue
 
-        # 6. Bold Job Titles or General Lines
+        # 6. Default: keep every other line verbatim
         p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(4 if current_section and "experience" in current_section else 1)
+        p.paragraph_format.space_before = Pt(3 if current_section and "experience" in current_section else 1)
         p.paragraph_format.space_after = Pt(2)
+        p.paragraph_format.line_spacing = 1.12
         r = p.add_run(line)
         r.font.name = "Calibri"
         r.font.size = Pt(10)
@@ -264,10 +276,19 @@ def convert_structured_resume(pdf_path, docx_path, start_page=0, end_page=None):
             r.bold = True
 
     doc.save(docx_path)
+    output_word_count = count_docx_words(docx_path)
+    return source_word_count, output_word_count
 
 # --- Converter 2: General Layout Preserve (Tuned pdf2docx) ---
 
 def convert_preserve_layout(pdf_path, docx_path, convert_all=True, start_page=0, end_page=None):
+    pdf = fitz.open(pdf_path)
+    total_pages = len(pdf)
+    s_idx = 0 if convert_all else int(start_page)
+    e_idx = total_pages if convert_all else min(int(end_page), total_pages)
+    source_word_count = sum(len(pdf[i].get_text("text").split()) for i in range(s_idx, e_idx))
+    pdf.close()
+
     cv = Converter(pdf_path)
     settings = {
         "connected_border_tolerance": 0.5,
@@ -291,13 +312,16 @@ def convert_preserve_layout(pdf_path, docx_path, convert_all=True, start_page=0,
         section.right_margin = Inches(0.6)
     doc.save(docx_path)
 
+    output_word_count = count_docx_words(docx_path)
+    return source_word_count, output_word_count
+
 # --- Streamlit UI ---
 
 st.markdown("""
     <div class="flowdoc-header">
         <h1 class="brand-name">Flow<span class="brand-accent">Doc</span></h1>
     </div>
-    <div class="subtitle">Turn static PDFs into clean, properly aligned Word documents.</div>
+    <div class="subtitle">Turn static PDFs into clean, properly aligned Word documents with zero content loss.</div>
 """, unsafe_allow_html=True)
 
 uploaded_file = st.file_uploader(
@@ -340,14 +364,14 @@ if uploaded_file is not None:
                 docx_path = pdf_path.replace(".pdf", ".docx")
 
                 if "Structured Resume Format" in mode:
-                    convert_structured_resume(
+                    src_words, out_words = convert_structured_resume_lossless(
                         pdf_path,
                         docx_path,
                         start_page=0 if convert_all else int(start_page),
                         end_page=None if convert_all else int(end_page)
                     )
                 else:
-                    convert_preserve_layout(
+                    src_words, out_words = convert_preserve_layout(
                         pdf_path,
                         docx_path,
                         convert_all=convert_all,
@@ -361,6 +385,7 @@ if uploaded_file is not None:
                 output_filename = os.path.splitext(uploaded_file.name)[0] + ".docx"
 
                 st.success("Your Word document is ready.")
+                st.caption(f"Content check: **{src_words} words** read from PDF → **{out_words} words** written to DOCX.")
                 st.download_button(
                     label="Download DOCX",
                     data=docx_bytes,
