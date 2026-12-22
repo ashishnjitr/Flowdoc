@@ -1,5 +1,8 @@
 import streamlit as st
 from pdf2docx import Converter
+import fitz  # PyMuPDF
+from docx import Document
+from docx.shared import Pt, Inches
 import tempfile
 import os
 
@@ -59,6 +62,78 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+def convert_clean_editable(pdf_path, docx_path, start_page=0, end_page=None):
+    """Extracts text in natural reading order with clean Word formatting (no floating boxes)."""
+    pdf = fitz.open(pdf_path)
+    doc = Document()
+
+    # Standardize page margins (0.75 in) for clean editing
+    for section in doc.sections:
+        section.top_margin = Inches(0.75)
+        section.bottom_margin = Inches(0.75)
+        section.left_margin = Inches(0.75)
+        section.right_margin = Inches(0.75)
+
+    # Set clean default font
+    style = doc.styles["Normal"]
+    style.font.name = "Calibri"
+    style.font.size = Pt(11)
+
+    total_pages = len(pdf)
+    end_idx = min(end_page, total_pages) if end_page is not None else total_pages
+
+    for page_num in range(start_page, end_idx):
+        page = pdf[page_num]
+        # Sort blocks top-to-bottom, left-to-right for proper alignment
+        blocks = page.get_text("blocks")
+        blocks.sort(key=lambda b: (round(b[1], 1), b[0]))
+
+        for b in blocks:
+            text = b[4].strip()
+            if not text:
+                continue
+            # Clean internal hard line breaks inside the same paragraph
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            cleaned_text = " ".join(lines)
+            p = doc.add_paragraph(cleaned_text)
+            p.paragraph_format.space_after = Pt(6)
+            p.paragraph_format.line_spacing = 1.15
+
+        if page_num < end_idx - 1:
+            doc.add_page_break()
+
+    pdf.close()
+    doc.save(docx_path)
+
+
+def convert_preserve_layout(pdf_path, docx_path, convert_all=True, start_page=0, end_page=None):
+    """Uses tuned pdf2docx parameters to reduce misalignment and broken tables."""
+    cv = Converter(pdf_path)
+    # Tuned settings to prevent aggressive box/table splitting
+    settings = {
+        "connected_border_tolerance": 0.5,
+        "line_overlap_threshold": 0.9,
+        "line_break_width_ratio": 0.5,
+        "line_separate_threshold": 5.0,
+        "new_paragraph_free_space_ratio": 0.85,
+        "multi_processing": False,
+    }
+    if convert_all:
+        cv.convert(docx_path, **settings)
+    else:
+        cv.convert(docx_path, start=int(start_page), end=int(end_page), **settings)
+    cv.close()
+
+    # Post-process: standardize margins so Word doesn't choke on weird PDF bounds
+    doc = Document(docx_path)
+    for section in doc.sections:
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
+        section.left_margin = Inches(0.6)
+        section.right_margin = Inches(0.6)
+    doc.save(docx_path)
+
+
 # Header
 st.markdown("""
     <div class="flowdoc-header">
@@ -76,6 +151,17 @@ uploaded_file = st.file_uploader(
 
 if uploaded_file is not None:
     st.info(f"Loaded: **{uploaded_file.name}** ({uploaded_file.size / 1024:.1f} KB)")
+
+    # Mode selector
+    mode = st.radio(
+        "Conversion Mode",
+        [
+            "Clean & Editable (Best for reformatting)",
+            "Preserve Original Layout (Keeps tables & columns)"
+        ],
+        index=0,
+        horizontal=True
+    )
 
     # Optional page range controls
     with st.expander("Conversion Options"):
@@ -100,12 +186,21 @@ if uploaded_file is not None:
 
                 docx_path = pdf_path.replace(".pdf", ".docx")
 
-                cv = Converter(pdf_path)
-                if convert_all:
-                    cv.convert(docx_path)
+                if "Clean & Editable" in mode:
+                    convert_clean_editable(
+                        pdf_path,
+                        docx_path,
+                        start_page=0 if convert_all else int(start_page),
+                        end_page=None if convert_all else int(end_page)
+                    )
                 else:
-                    cv.convert(docx_path, start=int(start_page), end=int(end_page))
-                cv.close()
+                    convert_preserve_layout(
+                        pdf_path,
+                        docx_path,
+                        convert_all=convert_all,
+                        start_page=start_page,
+                        end_page=end_page
+                    )
 
                 with open(docx_path, "rb") as f:
                     docx_bytes = f.read()
@@ -133,6 +228,6 @@ if uploaded_file is not None:
 # Footer
 st.markdown(
     '<div class="footer-note">FlowDoc keeps your files temporary and deletes them right after conversion. '
-    'Best results come from standard text-based PDFs.</div>',
+    'Use Clean & Editable mode when you plan to reformat the document in Word.</div>',
     unsafe_allow_html=True
 )
